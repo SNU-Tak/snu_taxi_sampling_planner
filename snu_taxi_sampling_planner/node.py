@@ -31,7 +31,19 @@ class SamplingPlannerNode(Node):
         ego = p("ego_role_name", "ego_vehicle")
         params = Params(v_nom=p("v_nom", Params.v_nom), a_brake=p("a_brake", Params.a_brake),
                         a_up=p("a_up", Params.a_up), standoff=p("standoff", Params.standoff),
-                        object_range=p("object_range", Params.object_range))
+                        object_range_front=p("object_range_front", Params.object_range_front),
+                        object_range_back=p("object_range_back", Params.object_range_back),
+                        object_range_side=p("object_range_side", Params.object_range_side),
+                        escape=p("escape", Params.escape), v_escape=p("v_escape", Params.v_escape),
+                        a_escape=p("a_escape", Params.a_escape),
+                        jerk_escape=p("jerk_escape", Params.jerk_escape),
+                        a_stop_check=p("a_stop_check", Params.a_stop_check),
+                        evade_margin=p("evade_margin", Params.evade_margin),
+                        road_prediction=p("road_prediction", Params.road_prediction),
+                        ped_range=p("ped_range", Params.ped_range), v_ped=p("v_ped", Params.v_ped),
+                        ped_standoff=p("ped_standoff", Params.ped_standoff),
+                        rear_threat=p("rear_threat", Params.rear_threat),
+                        rear_ttc=p("rear_ttc", Params.rear_ttc))
         gx, gy = p("goal_x", float("nan")), p("goal_y", float("nan"))
         self.goal = (gx, gy) if math.isfinite(gx) and math.isfinite(gy) else None
         decision_hz = p("decision_hz", 5.0)
@@ -41,12 +53,14 @@ class SamplingPlannerNode(Node):
         self.planner = SamplingPlanner(params, drivable)
         self.get_logger().info(
             f"sampling planner: v_nom {params.v_nom:.2f} m/s, {decision_hz:.0f} Hz, "
-            f"objects within {params.object_range:g} m, "
+            f"objects in the ego box front {params.object_range_front:g} / back "
+            f"{params.object_range_back:g} / side {params.object_range_side:g} m, escape "
+            + (f"to {params.v_escape:.2f} m/s at {params.a_escape:g} m/s^2, " if params.escape else "off, ")
             + (f"drivable {', '.join(lane_types)} lanes of {map_dir}" if drivable
                else "no drivable area (map_dir empty)"))
 
         self.odom = None
-        self.objects = np.zeros((0, 8))
+        self.objects = np.zeros((0, 9))
         self.reached = False
         self.status = {}
         latched = QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
@@ -80,10 +94,10 @@ class SamplingPlannerNode(Node):
 
     def _on_objects(self, m):
         # /perception/objects: map frame, absolute velocities, ego removed, dx / dy full size,
-        # no range limit (plan() keeps object_range around the ego)
-        rows = [[o.object_id, o.x, o.y, o.yaw, o.vx, o.vy, max(o.dx, 0.1), max(o.dy, 0.1)]
-                for o in m.objects]
-        self.objects = np.asarray(rows, dtype=np.float64).reshape(-1, 8)
+        # no range limit (plan() keeps the ego-aligned object_range_* box)
+        rows = [[o.object_id, o.x, o.y, o.yaw, o.vx, o.vy, max(o.dx, 0.1), max(o.dy, 0.1),
+                 o.class_id if o.object_classified else -1] for o in m.objects]
+        self.objects = np.asarray(rows, dtype=np.float64).reshape(-1, 9)
 
     def _on_goal(self, m):
         if m.named_goal_id:
@@ -119,6 +133,9 @@ class SamplingPlannerNode(Node):
         now = self.get_clock().now().nanoseconds * 1e-9
         cmd = self.planner.plan(self.odom, self.objects, now, goal_s)
         self._publish(cmd.accel, cmd.curvature, cmd.stop_request)
+        state, prev = cmd.info.get("state"), self.status.get("state")
+        if state != prev and ({"escape", "evade"} & {state, prev} or state == "blocked_stop_hit"):
+            self.get_logger().warn("sampling " + " ".join(f"{k}={v}" for k, v in cmd.info.items()))
         self.status = cmd.info
         self.status_pub.publish(String(data=json.dumps(cmd.info)))
         if cmd.path_xy is not None:

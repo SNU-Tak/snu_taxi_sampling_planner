@@ -15,22 +15,44 @@ RL planner([`snu_taxi_rl_planner`](https://github.com/SNU-Tak/snu_taxi_rl_planne
 offline map lane (주행 가능 영역)        ─┘                           ─> /sampling_planner/<ego>/status (JSON)
 ```
 
-물체는 거리 제한 없이 들어오고, planner가 ego 중심 `object_range`(기본 60 m) 안만 씁니다.
+물체는 거리 제한 없이 들어오고, planner가 ego 기준 정사각형(앞·뒤·좌우 각 64 m, `object_range_front/back/side`) 안만 씁니다.
+(2026-11-30: 60 m 원 → BEVFusion식 ±64 m 정사각형, BEVFusion 입력을 받을 PlanT와 영역을 맞춤)
 
 ## 한 주기 (5 Hz)
 
 1. **기준선** (`geometry.py`): 경로 중심선을 uniform cubic B-spline으로 평활하고 호 길이 s로 다시 샘플합니다.
    ego를 투영해 (s, d)를 얻고, 기준선에서 `off_route_m`(8 m) 넘게 벗어나면 `stop_request`를 냅니다.
-2. **후보** (`lattice.py`): 목표 횡오프셋 −4.0…+4.0 m(0.5 m 간격, 17개) × 전이 길이 3개 = 51개.
+2. **후보** (`lattice.py`): 목표 횡오프셋 −4.0…+4.0 m(0.5 m 간격, 중앙 ±1 m 안은 0.25 m 간격, 21개) × 전이 길이 3개 = 63개.
    각 후보는 현재 (d, d′, d″)에서 목표 오프셋까지 quintic 다항식이고, 길이는 max(8 s × v_nom, 40 m)입니다.
 3. **실현성**: 곡률 |κ| ≤ 0.9 × 0.46 1/m, 차체 footprint 네 모서리가 주행 가능 영역(`drivable.py`) 안.
-4. **충돌 검사** (`collision.py`): 물체를 등속 직선으로 예측해 같은 시각끼리 박스 대 박스로 검사합니다.
+   모서리가 가장자리에서 `edge_margin`(0.2 m) 안으로 들어오는 경로는 비용 `w_edge`(20)를 더합니다(금지는 아님).
+4. **충돌 검사** (`collision.py`): 물체를 등속으로 예측해 같은 시각끼리 박스 대 박스로 검사합니다.
+   경로 근처(|d| ≤ 8 m)에서 도로 방향(±45°, 양방향)으로 움직이는 차량은 기준선 Frenet 좌표에서 등속(s 방향 속도와
+   옆 방향 속도 유지)으로 예측해 커브를 따라가고, 가로지르는 차·보행자는 직선 등속입니다(`road_prediction`).
    같은 방향으로 움직이는 앞차는 피하지 않고 따라가고(종방향에서만 사용), 3 s 넘게 멈춘 같은 방향 차량은
-   장애물로 바꿔 피합니다. 뒤에서 오는 같은 방향 차는 무시합니다.
-5. **선택**: 충돌 없는 후보 중 비용(중심 선호, 직전 선택 유지, 완만한 전이, 근접 여유) 최소.
+   장애물로 바꿔 피합니다. ego와 나란한 같은 방향 차(도로 방향으로 겹치거나 1 m 이내, 옆 합류 등)는 충돌 검사에
+   넣습니다. 그보다 뒤의 같은 방향 차는 경로 선택에 쓰지 않고, 고른 경로를 순항하면 `rear_ttc`(3 s) 안에
+   받힐 때(또는 서도 받힐 때)만 escape(가속)로 피합니다(2026-12-01).
+5. **선택**: 충돌 없는 후보 중 비용(중심 선호, 직전 선택 유지, 완만한 전이, 근접 여유, 가장자리) 최소.
+   측면 여유 0.4 m로 빈 후보가 없으면 `margin_lat_tight`(0.2 m)로 다시 보고, 있으면 `v_squeeze`(3 m/s) 이하로 지나갑니다(state `squeeze`).
 6. **종방향**: 목표 속도 = min(v_nom, 코너 상한 √(a_lat/|κ|), 정지 envelope, 앞차 envelope).
    위로는 `a_up`, 아래로는 −8 m/s²까지 내고, 출발 직후 가속은 `jerk_up`으로 천천히 올립니다.
-7. **추종**: 선택한 경로에 pure pursuit(`snu_taxi_actuation.tracking.track`) → κ.
+   - **위기 가속(escape)**: 모든 후보가 순항 시간표로 충돌하고, 고른 경로에서 `a_stop_check`(3 m/s²)로 서도
+     물체가 와서 부딪히면(위협이 ego 쪽으로 옴) 모든 후보를 "30 km/h(`v_escape`)까지 `a_escape`(2.5 m/s²)로
+     가속" 시간표로 다시 검사합니다(따라가던 앞차도 포함). 충돌 없는 후보가 있으면 그중 비용 최소를 골라
+     `a_escape`로 가속합니다(올림 `jerk_escape` 5 m/s³, 앞차 envelope 미적용). 없으면 그대로 제동합니다.
+     정지로 피할 수 있는 상황(앞을 가로지르는 차가 멀리 있음)에서는 쓰지 않습니다.
+   - 막힘일 때는 비용 순으로 "실제로 설 자리(첫 충돌 standoff 앞, 그보다 가까우면 `a_stop_check`)에 서도 안 맞는"
+     경로를 고릅니다(반대 차선에서 자기 차선으로 돌아가 버스 뒤에 서기 등).
+   - **evade (horizon 축소)**: 가속 시간표에도 빈 경로가 없으면 순항·가속 두 시간표 중 첫 충돌이 가장 늦은 경로를
+     고르고, 그 시각이 서는 경우보다 `evade_margin`(0.5 s) 이상 늦으면 그 경로로 갑니다(다음 주기에 다시 계획).
+     아니면 `blocked_stop_hit`로 제동합니다. "서도 맞는가"와 evade의 충돌 시각은 움직이는 물체만 보고(멈춘 차는
+     멈춘 ego를 칠 수 없음), evade 경로 위의 정지 장애물 앞에서는 정지 envelope으로 섭니다.
+7. **보행자** (class 8, 2026-12-01): 따라가지 않고 직선 등속으로만 예측합니다. 보행자가 얽힌 위협에는 escape·evade를
+   쓰지 않고 제동합니다. 도로(주행 가능 영역, 횡단보도 포함) 위 보행자가 경로 앞 `ped_range`(30 m) 안에 있으면
+   `v_ped`(10 km/h) 이하로 감속하고, 앞 범퍼가 보행자 `ped_standoff`(7 m) 앞에 서도록 정지 envelope을 겁니다.
+   보도 위 보행자는 일반 충돌 검사만 받습니다(그냥 지나감). 횡단보도 위치는 쓰지 않습니다.
+8. **추종**: 선택한 경로에 pure pursuit(`snu_taxi_actuation.tracking.track`) → κ.
 
 목표점이 경로 위 앞에 있으면 그 앞에 서고(`stop_request`), 도착 후에는 정지를 유지합니다.
 
@@ -41,7 +63,11 @@ offline map lane (주행 가능 영역)        ─┘                           
 | `v_nom` | 5.56 m/s | 순항 속도 (launch가 `vehicle_v_nom` 또는 `v_nom:=`으로 넣음) |
 | `a_up`, `a_brake` | 1.5, 2.0 m/s² | 가속 상한, 계획 감속도 |
 | `standoff` | 6.0 m | 첫 충돌 지점 앞 정지 여유 |
-| `object_range` | 60 m | 쓰는 물체 범위 (ego 중심 거리) |
+| `escape`, `v_escape`, `a_escape`, `jerk_escape`, `a_stop_check` | true, 8.33 m/s, 2.5 m/s², 5 m/s³, 3 m/s² | 위기 가속 (위 6) |
+| `evade_margin` | 0.5 s | horizon 축소 경로를 고르는 최소 이득 (위 6) |
+| `road_prediction` | true | 도로 따라가는 예측 (위 4) |
+| `ped_range`, `v_ped`, `ped_standoff` | 30 m, 2.78 m/s, 7 m | 도로 위 보행자 감속·정지 (위 7) |
+| `object_range_front` / `_back` / `_side` | 64 / 64 / 64 m | 쓰는 물체 범위 (ego 기준 정사각형) |
 | `decision_hz` | 5 | 결정 주기 |
 | `map_dir` | (launch가 넣음) | offline map 폴더. 비우면 주행 가능 영역 검사 없음 |
 | `drivable_lane_types` | Driving, Shoulder, Parking | 주행 가능으로 볼 차선 종류 |

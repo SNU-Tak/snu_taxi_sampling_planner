@@ -91,8 +91,8 @@ def test_parked_car_is_passed_through_free_space():
 
 
 def test_parked_car_with_the_opposite_lane_busy_and_no_parking_lane_stops():
-    # the oncoming car starts 60.1 m away, just outside the default object_range (60 m)
-    pl = make(parking=False, object_range=float("inf"))
+    # the oncoming car starts 60.1 m away (the range is not what this test is about)
+    pl = make(parking=False, object_range_front=float("inf"))
     c = pl.plan((0.0, 0.0, 0.0, 5.0), objs(car(1, 30.0, 0.0), car(2, 60.0, 3.5, vx=-6.0)), now=0.0)
     assert c.info["state"] == "blocked" and c.info["target_d"] == 0.0 and c.info["free"] is not None
     # closer: on the braking envelope, staying in the own lane
@@ -102,11 +102,21 @@ def test_parked_car_with_the_opposite_lane_busy_and_no_parking_lane_stops():
 
 
 def test_objects_beyond_object_range_are_ignored():
-    # perception sends every object in the world; the planner keeps object_range around the ego
+    # perception sends every object in the world; the planner keeps an ego-aligned box
     lead = objs(car(1, 15.0, 0.0, vx=3.0))
-    for rng, follows in ((60.0, True), (10.0, False)):
-        c = make(object_range=rng).plan((0.0, 0.0, 0.0, 5.0), lead, now=0.0)
+    for rng, follows in ((64.0, True), (10.0, False)):
+        c = make(object_range_front=rng).plan((0.0, 0.0, 0.0, 5.0), lead, now=0.0)
         assert (c.info["reason"] == "follow") == follows, (rng, c.info)
+
+
+def test_object_box_is_square_in_the_ego_frame():
+    # default +-64 m box: a parked car at (60, 60) (inside the square, outside a 64 m circle) is used,
+    # one 70 m to the side or 70 m behind is not
+    inside = make().plan((0.0, 0.0, 0.0, 5.0), objs(car(1, 60.0, 60.0)), now=0.0)
+    side = make().plan((0.0, 0.0, 0.0, 5.0), objs(car(1, 10.0, 70.0)), now=0.0)
+    behind = make().plan((0.0, 0.0, 0.0, 5.0), objs(car(1, -70.0, 0.0)), now=0.0)
+    assert inside.info["avoid"] == 1 and side.info["avoid"] == 0 and behind.info["avoid"] == 0
+
 
 
 def test_moving_lead_is_followed_not_passed():
@@ -130,8 +140,28 @@ def test_oncoming_car_invading_the_lane_is_avoided_to_the_right():
 
 
 def test_follower_behind_is_ignored():
-    c = make().plan((0.0, 0.0, 0.0, 5.0), objs(car(1, -8.0, 0.0, vx=7.0)), now=0.0)
-    assert c.info["target_d"] == 0.0 and c.info["reason"] == "cruise"
+    # closing 2 m/s from 20 m behind: a hit only after rear_ttc -> the follower's business
+    c = make().plan((0.0, 0.0, 0.0, 5.0), objs(car(1, -20.0, 0.0, vx=7.0)), now=0.0)
+    assert c.info["target_d"] == 0.0 and c.info["reason"] == "cruise" and c.info["state"] == "clear"
+
+
+def test_fast_vehicle_close_behind_is_escaped_by_speeding_up():
+    # closing 3 m/s from 8 m behind (bumper gap ~3.9 m): hit in ~1.3 s at cruise -> escape
+    c = make().plan((0.0, 0.0, 0.0, 5.0), objs(car(1, -8.0, 0.0, vx=8.0)), now=0.0)
+    assert c.info["state"] == "escape" and c.info["rear_hit_s"] <= Params().rear_ttc and c.accel > 0.0
+
+
+def test_car_merging_alongside_is_checked_not_dropped():
+    # a car level with the ego (centre 1 m behind) in the parking lane, angling into the own lane
+    pl = make()
+    merger = car(1, -1.0, -3.0, vx=5.5, vy=1.2)
+    avoid, follow = pl.classify(pl.ref.project(0.0, 0.0)[0], objs(merger), 0.0)
+    assert len(avoid) == 1 and len(follow) == 0 and len(pl.rear) == 0
+    c = pl.plan((0.0, 0.0, 0.0, 5.0), objs(merger), now=0.0)
+    assert c.info["state"] != "clear" or c.info["target_d"] > 0.0      # yields or moves away
+    # a car level with the ego driving straight in the neighbour lane does not stop it
+    c = make().plan((0.0, 0.0, 0.0, 5.0), objs(car(2, -1.0, -3.0, vx=5.0)), now=0.0)
+    assert c.info["state"] == "clear" and c.info["v_target"] > 5.0
 
 
 def test_stops_at_the_goal():
@@ -181,3 +211,173 @@ def test_slows_before_a_tight_corner():
     assert c.info["v_target"] == pytest.approx(5.56)            # braking at 2 m/s^2 can wait
     c = pl.plan((-2.0, -12.0, 0.0, 5.5), objs(), now=0.2)        # 2 m before it
     assert c.info["v_target"] < 5.2 and c.accel < 0.0          # sqrt(2.0 * 12) = 4.9 m/s cap
+
+
+# ── escape (hard speed-up when stopping is hit anyway) ───────────────────────
+def crossing(x, y0, vy=6.0):
+    return car(9, x, y0, vy=vy)                       # crosses every lane from the right
+
+
+def test_crossing_car_that_a_stop_avoids_is_waited_for():
+    # a slow 12 m bus crossing 12 m ahead covers every lane for seconds: braking stops well before
+    bus = car(9, 12.0, -6.0, vy=2.0, length=12.0, width=2.5)
+    c = make().plan((0.0, 0.0, 0.0, 5.5), objs(bus), now=0.0)
+    assert c.info["state"] == "blocked" and c.accel < 0.0
+
+
+def test_crossing_car_that_hits_the_stop_is_escaped_by_speeding_up():
+    # 6.5 m ahead: braking at 3 m/s^2 ends 5 m on, inside its sweep; at cruise the ego is hit
+    # too, at 2.5 m/s^2 up to 30 km/h its tail clears the car's line in time
+    pl = make()
+    c = pl.plan((0.0, 0.0, 0.0, 5.5), objs(crossing(6.5, -12.0)), now=0.0)
+    assert c.info["state"] == "escape" and c.info["reason"] == "escape"
+    assert c.accel == pytest.approx(Params().jerk_escape * 0.2)       # rise limit, first cycle
+    c = pl.plan((1.2, 0.0, 0.0, 5.7), objs(crossing(6.5, -10.8)), now=0.2)
+    assert c.info["state"] == "escape" and c.accel == pytest.approx(2 * Params().jerk_escape * 0.2)
+    c = pl.plan((2.4, 0.0, 0.0, 6.1), objs(crossing(6.5, -9.6)), now=0.4)
+    assert c.info["state"] == "escape" and c.accel == pytest.approx(Params().a_escape)
+    assert c.info["v_target"] == pytest.approx(Params().v_escape, abs=0.05)
+
+
+def test_escape_can_be_switched_off():
+    c = make(escape=False).plan((0.0, 0.0, 0.0, 5.5), objs(crossing(6.5, -12.0)), now=0.0)
+    assert c.info["state"] == "blocked" and c.accel < 0.0
+
+
+def test_no_escape_when_speeding_up_is_hit_too():
+    # 2 m ahead and about to enter the lane: nothing clears it
+    c = make().plan((0.0, 0.0, 0.0, 5.5), objs(crossing(3.0, -5.0)), now=0.0)
+    assert c.info["state"] == "blocked_stop_hit" and c.accel < 0.0
+
+
+def test_trapped_in_the_opposite_lane_evades_toward_the_own_lane():
+    # in the opposite lane at 3 m/s, a bus 20 m ahead in the own lane, an oncoming car 25 m away:
+    # no path is clear at either timing and every stop is hit (~3.2 s); the path back to the own
+    # lane only meets the (static) bus, so it is taken and the ego stops behind the bus on it
+    pl = make(parking=False)
+    bus = car(1, 20.0, 0.0, length=12.0, width=2.5)
+    c = pl.plan((0.0, 3.5, 0.0, 3.0), objs(bus, car(2, 25.0, 3.5, vx=-6.0)), now=0.0)
+    assert c.info["state"] == "evade" and c.info["target_d"] < 1.0
+    assert c.info["t_hit"] is None and c.info["t_stop_hit"] < 4.0     # no moving object meets it
+    assert c.info["v_target"] < 4.5                     # stop envelope for the bus (14 m - standoff)
+
+
+def test_trapped_further_back_returns_and_stops_behind_the_bus():
+    # same, but the oncoming car is 35 m away: stopping back in the own lane is safe -> blocked
+    pl = make(parking=False)
+    bus = car(1, 20.0, 0.0, length=12.0, width=2.5)
+    c = pl.plan((0.0, 3.5, 0.0, 3.0), objs(bus, car(2, 35.0, 3.5, vx=-6.0)), now=0.0)
+    assert c.info["state"] == "blocked" and c.info["target_d"] <= 0.5 and "t_stop_hit" not in c.info
+
+
+def test_a_parked_car_never_makes_the_stop_unsafe():
+    # standing 1 m behind a parked car (inside the margins): only moving objects can hit a stop
+    c = make(parking=False, opposite=False).plan((0.0, 0.0, 0.0, 0.0), objs(car(1, 5.6, 0.0)), now=0.0)
+    assert c.info["state"] == "blocked" and c.accel <= 0.0
+
+
+# ── prediction along the road ─────────────────────────────────────────────────
+def arc_route(r=40.0):
+    a = np.linspace(-math.pi / 2, math.pi / 2, 200)          # left-hand bend, centre (0, 0)
+    return [(r * math.cos(t), r * math.sin(t)) for t in a]
+
+
+def test_oncoming_car_on_a_bend_is_predicted_along_its_lane():
+    from snu_taxi_sampling_planner.collision import predict
+    pl = SamplingPlanner(Params(), None)
+    pl.set_route(arc_route())
+    # oncoming car on the left lane (d = +3.5, radius 36.5) at the bend apex, 6 m/s
+    rows = objs(car(7, 36.5, 0.0, vy=-6.0, yaw=-math.pi / 2))
+    avoid, _ = pl.classify(0.0, rows, 0.0)
+    assert avoid[0, 10] == 1.0                                # road prediction
+    t = np.array([0.0, 2.0, 4.0])
+    px, py, _ = predict(avoid[:, :7], t, 8.0, pl._road(avoid))
+    r = np.hypot(px[:, 0], py[:, 0])
+    assert np.allclose(r, 36.5, atol=0.1)                     # stays in its lane
+    sx, sy, _ = predict(avoid[:, :7], t, 8.0)                 # straight line leaves the bend
+    assert np.hypot(sx[-1, 0], sy[-1, 0]) - 36.5 > 0.5
+
+
+def test_crossing_traffic_keeps_the_straight_line_prediction():
+    pl = make()
+    avoid, _ = pl.classify(0.0, objs(car(9, 20.0, -8.0, vy=6.0)), 0.0)
+    assert avoid[0, 10] == 0.0
+
+
+def test_lane_invader_keeps_its_offset_on_a_bend():
+    # D1 style: an oncoming car 0.6 m over the centre line through the bend
+    from snu_taxi_sampling_planner.collision import predict
+    pl = SamplingPlanner(Params(), None)
+    pl.set_route(arc_route())
+    d = 1.75 + 1.0 - 0.6                                      # body edge 0.6 m into the ego lane
+    rows = objs(car(7, 40.0 - d, 0.0, vy=-6.0, yaw=-math.pi / 2))
+    avoid, _ = pl.classify(0.0, rows, 0.0)
+    px, py, _ = predict(avoid[:, :7], np.array([3.0]), 8.0, pl._road(avoid))
+    assert abs(np.hypot(px[0, 0], py[0, 0]) - (40.0 - d)) < 0.1
+
+
+def test_tight_gap_beside_an_invading_oncoming_car_is_squeezed_through_slowly():
+    # parked row on the right (edge at -1.65 m), an oncoming car 0.8 m over the centre line
+    # (edge at +0.9 m): 2.55 m gap, too little for the 0.4 m side margins but enough for 0.2 m
+    parked = [car(10 + k, 8.0 + 7.0 * k, -2.9, width=2.5) for k in range(8)]
+    c = make().plan((0.0, 0.0, 0.0, 5.0), objs(*parked, car(2, 45.0, 2.0, vx=-6.0)), now=0.0)
+    assert c.info["state"] == "squeeze" and c.info["v_target"] == pytest.approx(Params().v_squeeze)
+    assert c.info["target_d"] < 0.0
+
+
+def test_corner_near_the_road_edge_costs_but_is_allowed():
+    # no parking lane: the own-lane right edge is at -1.75 m, so d <= -0.75 puts a corner within
+    # edge_margin of it: allowed, chosen only when an invading oncoming car needs it
+    pl = make(parking=False)
+    c = pl.plan((0.0, 0.0, 0.0, 5.0), objs(), now=0.0)
+    assert c.info["target_d"] == 0.0
+    c = pl.plan((0.0, 0.0, 0.0, 5.0), objs(car(2, 45.0, 2.1, vx=-6.0)), now=0.2)
+    assert c.info["state"] in ("clear", "squeeze") and c.info["target_d"] < 0.0
+
+
+# ── pedestrians ───────────────────────────────────────────────────────────────
+def walker(oid, x, y, vx=0.0, vy=0.0):
+    return car(oid, x, y, vx=vx, vy=vy, length=0.6, width=0.6) + [Params().ped_class]
+
+
+def test_pedestrian_on_the_road_ahead_slows_to_10_kmh_and_stops_short_of_it():
+    pl = make()
+    c = pl.plan((0.0, 0.0, 0.0, 5.5), objs9(walker(5, 28.0, 3.5)), now=0.0)   # opposite lane
+    assert c.info["reason"] in ("ped_slow", "ped_stop") and c.info["v_target"] <= Params().v_ped
+    c = pl.plan((17.0, 0.0, 0.0, 2.8), objs9(walker(5, 28.0, 3.5)), now=0.2)
+    assert c.info["reason"] == "ped_stop" and c.accel < 0.0
+    # stopped 7 m (front bumper) short of it: holds
+    x_stop = 28.0 - Params().ped_standoff - 0.5 * Params().ego_length
+    c = pl.plan((x_stop, 0.0, 0.0, 0.0), objs9(walker(5, 28.0, 3.5)), now=0.4)
+    assert c.info["v_target"] == 0.0
+
+
+def test_pedestrian_on_the_sidewalk_is_passed_at_cruise():
+    # sidewalk right of the parking lane (y = -5.5): not drivable
+    c = make().plan((0.0, 0.0, 0.0, 5.5), objs9(walker(5, 15.0, -5.5)), now=0.0)
+    assert c.info["reason"] == "cruise" and c.info["v_target"] > 5.0
+
+
+def test_pedestrian_beyond_the_range_does_not_slow():
+    c = make().plan((0.0, 0.0, 0.0, 5.5), objs9(walker(5, 45.0, 3.5)), now=0.0)
+    assert c.info["reason"] == "cruise"
+
+
+def test_pedestrian_is_never_outrun():
+    # a running pedestrian from the right that hits the stop: a vehicle there would be escaped
+    # from by speeding up; a pedestrian is braked for
+    run = walker(9, 6.0, -6.0, vy=4.0)
+    as_car = make(ped_class=99).plan((0.0, 0.0, 0.0, 5.5), objs9(run), now=0.0)
+    assert as_car.info["state"] == "escape"
+    c = make().plan((0.0, 0.0, 0.0, 5.5), objs9(run), now=0.0)
+    assert c.info["state"] == "blocked_stop_hit" and c.accel < 0.0
+
+
+def test_walking_pedestrian_is_not_followed():
+    pl = make()
+    avoid, follow = pl.classify(0.0, objs9(walker(5, 10.0, 0.0, vx=1.5)), 0.0)
+    assert len(follow) == 0 and len(avoid) == 1 and avoid[0, 14] == 1.0 and avoid[0, 10] == 0.0
+
+
+def objs9(*rows):
+    return np.asarray(rows, float).reshape(-1, 9)
