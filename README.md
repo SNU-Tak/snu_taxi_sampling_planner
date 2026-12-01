@@ -15,8 +15,9 @@ RL planner([`snu_taxi_rl_planner`](https://github.com/SNU-Tak/snu_taxi_rl_planne
 offline map lane (주행 가능 영역)        ─┘                           ─> /sampling_planner/<ego>/status (JSON)
 ```
 
-물체는 거리 제한 없이 들어오고, planner가 ego 기준 정사각형(앞·뒤·좌우 각 64 m, `object_range_front/back/side`) 안만 씁니다.
-(2026-11-30: 60 m 원 → BEVFusion식 ±64 m 정사각형, BEVFusion 입력을 받을 PlanT와 영역을 맞춤)
+물체는 거리 제한 없이 들어오고, planner는 PlanT v9과 같은 범위 안만 씁니다: PlanT 타원(옆·뒤 50 m, 앞쪽 배율 2)
+**그리고** ego 중심 64 m 원 안 → 앞 64 m, 옆·뒤 50 m (`object_range`, `object_range_front_scale`, `object_range_max`).
+(2026-11-30: 60 m 원 → ±64 m 정사각형, 2026-12-01: PlanT v9 범위(snu_taxi_eval README)와 맞춤)
 
 ## 한 주기 (5 Hz)
 
@@ -67,7 +68,7 @@ offline map lane (주행 가능 영역)        ─┘                           
 | `evade_margin` | 0.5 s | horizon 축소 경로를 고르는 최소 이득 (위 6) |
 | `road_prediction` | true | 도로 따라가는 예측 (위 4) |
 | `ped_range`, `v_ped`, `ped_standoff` | 30 m, 2.78 m/s, 7 m | 도로 위 보행자 감속·정지 (위 7) |
-| `object_range_front` / `_back` / `_side` | 64 / 64 / 64 m | 쓰는 물체 범위 (ego 기준 정사각형) |
+| `object_range`, `object_range_front_scale`, `object_range_max` | 50 m, 2, 64 m | 쓰는 물체 범위 (PlanT 타원 ∩ ego 중심 원) |
 | `decision_hz` | 5 | 결정 주기 |
 | `map_dir` | (launch가 넣음) | offline map 폴더. 비우면 주행 가능 영역 검사 없음 |
 | `drivable_lane_types` | Driving, Shoulder, Parking | 주행 가능으로 볼 차선 종류 |

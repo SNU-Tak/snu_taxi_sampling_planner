@@ -87,12 +87,14 @@ class Params:
     road_prediction: bool = True
     road_angle_deg: float = 45.0
     road_max_d: float = 8.0           # [m]
-    # objects used: centre inside an ego-aligned box (user 2026-11-30: square +-64 m, the BEVFusion
-    # style detection area a BEVFusion-fed PlanT will see; was a 60 m circle). Perception sends
+    # objects used: centre inside the PlanT v9 range (user 2026-12-01, snu_taxi_eval README): the
+    # PlanT ellipse - radius object_range behind / to the side, stretched by object_range_front_scale
+    # ahead - AND within object_range_max of the ego centre (a circle), i.e. 64 m ahead, 50 m to the
+    # side and behind. Was a +-64 m square (11-30), before that a 60 m circle. Perception sends
     # every object in the world.
-    object_range_front: float = 64.0  # [m] ahead of the ego centre
-    object_range_back: float = 64.0   # [m] behind
-    object_range_side: float = 64.0   # [m] to each side
+    object_range: float = 50.0             # [m] ellipse radius behind / to the side (PlanT RANGE)
+    object_range_front_scale: float = 2.0  # ellipse stretch ahead (PlanT FRONT)
+    object_range_max: float = 64.0         # [m] circle around the ego centre
 
 
 @dataclass
@@ -209,8 +211,8 @@ class SamplingPlanner:
         dx, dy = objects[:, 1] - x, objects[:, 2] - y
         fwd = dx * math.cos(yaw) + dy * math.sin(yaw)              # ego frame: forward, left
         left = -dx * math.sin(yaw) + dy * math.cos(yaw)
-        objects = objects[(fwd <= p.object_range_front) & (fwd >= -p.object_range_back)
-                          & (np.abs(left) <= p.object_range_side)]
+        ell = np.where(fwd > 0.0, fwd / p.object_range_front_scale, fwd) ** 2 + left ** 2
+        objects = objects[(ell <= p.object_range ** 2) & (fwd ** 2 + left ** 2 <= p.object_range_max ** 2)]
         avoid, follow = self.classify(s0, objects, now)
         # pedestrians on the road ahead (the drivable area, crosswalks included)
         peds = avoid[avoid[:, 14] > 0.5]

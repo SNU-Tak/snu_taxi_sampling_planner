@@ -92,7 +92,7 @@ def test_parked_car_is_passed_through_free_space():
 
 def test_parked_car_with_the_opposite_lane_busy_and_no_parking_lane_stops():
     # the oncoming car starts 60.1 m away (the range is not what this test is about)
-    pl = make(parking=False, object_range_front=float("inf"))
+    pl = make(parking=False, object_range_max=float("inf"))
     c = pl.plan((0.0, 0.0, 0.0, 5.0), objs(car(1, 30.0, 0.0), car(2, 60.0, 3.5, vx=-6.0)), now=0.0)
     assert c.info["state"] == "blocked" and c.info["target_d"] == 0.0 and c.info["free"] is not None
     # closer: on the braking envelope, staying in the own lane
@@ -102,21 +102,24 @@ def test_parked_car_with_the_opposite_lane_busy_and_no_parking_lane_stops():
 
 
 def test_objects_beyond_object_range_are_ignored():
-    # perception sends every object in the world; the planner keeps an ego-aligned box
+    # perception sends every object in the world; the planner keeps the PlanT range
     lead = objs(car(1, 15.0, 0.0, vx=3.0))
     for rng, follows in ((64.0, True), (10.0, False)):
-        c = make(object_range_front=rng).plan((0.0, 0.0, 0.0, 5.0), lead, now=0.0)
+        c = make(object_range_max=rng).plan((0.0, 0.0, 0.0, 5.0), lead, now=0.0)
         assert (c.info["reason"] == "follow") == follows, (rng, c.info)
 
 
-def test_object_box_is_square_in_the_ego_frame():
-    # default +-64 m box: a parked car at (60, 60) (inside the square, outside a 64 m circle) is used,
-    # one 70 m to the side or 70 m behind is not
-    inside = make().plan((0.0, 0.0, 0.0, 5.0), objs(car(1, 60.0, 60.0)), now=0.0)
-    side = make().plan((0.0, 0.0, 0.0, 5.0), objs(car(1, 10.0, 70.0)), now=0.0)
-    behind = make().plan((0.0, 0.0, 0.0, 5.0), objs(car(1, -70.0, 0.0)), now=0.0)
-    assert inside.info["avoid"] == 1 and side.info["avoid"] == 0 and behind.info["avoid"] == 0
-
+def test_object_range_is_the_plant_ellipse_within_64_m():
+    # default (PlanT v9, 2026-12-01): ellipse 50 m behind / to the side, x2 ahead, cut to a 64 m
+    # circle -> 64 m ahead, 50 m to the side and behind
+    def used(x, y):
+        return make().plan((0.0, 0.0, 0.0, 5.0), objs(car(1, x, y)), now=0.0).info["avoid"] == 1
+    assert used(63.0, 0.0) and not used(65.0, 0.0)              # ahead: the circle
+    assert used(10.0, 49.0) and not used(10.0, 51.0)            # side: the ellipse
+    assert used(-49.0, 2.0) and not used(-51.0, 2.0)            # behind
+    assert used(55.0, 30.0)                                     # front diagonal inside both
+    assert not used(45.0, 45.0)                                 # in the circle (63.6 m), outside the ellipse
+    assert not used(60.0, 30.0)                                 # in the ellipse, outside the circle (67 m)
 
 
 def test_moving_lead_is_followed_not_passed():
