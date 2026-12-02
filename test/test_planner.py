@@ -338,6 +338,61 @@ def test_corner_near_the_road_edge_costs_but_is_allowed():
     assert c.info["state"] in ("clear", "squeeze") and c.info["target_d"] < 0.0
 
 
+def test_drivable_clearance_is_the_outer_road_edge():
+    g = road(parking=True)                      # own lane |y| <= 1.75, parking -4.25 .. -1.75
+    assert g.clearance(50.0, -1.75) == pytest.approx(1.25, abs=0.01)    # lane line inside the road
+    assert g.clearance(50.0, -3.8) == pytest.approx(0.45, abs=0.15)
+    assert g.clearance(50.0, 4.95) == pytest.approx(0.3, abs=0.15)       # opposite lane outer edge 5.25
+    assert g.clearance(50.0, 6.0) == 0.0
+
+
+def test_overtaking_a_bus_does_not_hug_the_road_edge():
+    # Bicee B / B301 dt -6 (12-01): a bus over the lane line pushed the ego to d = 4 with a corner
+    # 0.2 m from the curb to keep 1 m from the bus; the edge cost now outweighs that
+    pl = make(parking=False)
+    bus = car(1, 25.0, 0.6, length=12.0, width=2.5)
+    for k in range(40):                         # long enough for the bus to count as static
+        c = pl.plan((0.0, 0.0, 0.0, 4.0), objs(bus), now=0.2 * k)
+    assert c.info["state"] in ("clear", "squeeze") and 2.5 <= c.info["target_d"] <= 3.5
+    xy = c.path_xy
+    yaw = np.arctan2(np.gradient(xy[:, 1]), np.gradient(xy[:, 0]))
+    corners = footprint_corners(xy[:, 0], xy[:, 1], yaw, 3.63 / 2, 1.90 / 2)
+    assert pl.drivable.clearance(corners[..., 0], corners[..., 1]).min() >= 0.3
+
+
+def bay_departure(bus_x0, steps):
+    """Ego standing in the parking lane (d = -3) with cars 10 m ahead and 1.5 m behind; two buses
+    in the own lane coming from behind at 7 m/s, 20 m apart (the 12-02 Bpowerd / Biceed case)."""
+    pl = make()
+    ahead, behind = car(1, 15.7, -3.0), car(3, -5.7, -3.0)
+    out = []
+    for k in steps:
+        bx = bus_x0 + 7.0 * 0.2 * k
+        o = objs(ahead, behind, car(2, bx, 0.0, vx=7.0, length=12.0, width=2.5),
+                 car(4, bx - 20.0, 0.0, vx=7.0, length=12.0, width=2.5))
+        out.append((bx, pl.plan((0.0, -3.0, 0.0, 0.0), o, now=0.2 * k)))
+    return out
+
+
+def test_leaving_a_bay_waits_for_the_buses_from_behind():
+    for bx, c in bay_departure(-20.0, range(0, 40, 4)):
+        if bx - 20.0 + 6.0 < 0.0:                     # the second bus's front is still behind the ego
+            assert c.accel <= 0.05, (bx, c.info)
+            assert c.info["state"].startswith("blocked"), (bx, c.info)
+
+
+def test_leaving_a_bay_merges_once_the_buses_are_past():
+    bx, c = bay_departure(-20.0, [60])[0]
+    assert c.info["state"] == "clear" and c.info["target_d"] >= 0.0 and c.accel > 0.0
+
+
+def test_a_follower_in_the_own_lane_does_not_stop_the_ego():
+    # a car behind in the ego's own lane is its follower, not a merge threat
+    pl = make()
+    c = pl.plan((0.0, 0.0, 0.0, 5.0), objs(car(2, -12.0, 0.0, vx=7.0)), now=0.0)
+    assert c.info["state"] == "clear" and c.info.get("merge_threats") is None
+
+
 # ── pedestrians ───────────────────────────────────────────────────────────────
 def walker(oid, x, y, vx=0.0, vy=0.0):
     return car(oid, x, y, vx=vx, vy=vy, length=0.6, width=0.6) + [Params().ped_class]
@@ -384,3 +439,33 @@ def test_walking_pedestrian_is_not_followed():
 
 def objs9(*rows):
     return np.asarray(rows, float).reshape(-1, 9)
+
+
+# ── pedestrians setting off while the ego is already crossing (user 2026-12-02) ───────────────
+def test_walker_setting_off_when_the_ego_is_already_on_the_crosswalk_is_not_braked_for():
+    # 5.5 m/s, a walker 2 m ahead of the front bumper starts from the far side of the opposite lane:
+    # the ego could not stop before its line at 3 m/s^2 and clears it long before the walker arrives
+    pl = make()
+    x_ped = 0.5 * Params().ego_length + 2.0
+    c = pl.plan((0.0, 0.0, 0.0, 5.5), objs9(walker(5, x_ped, 4.5, vy=-1.25)), now=0.0)
+    assert not c.info["reason"].startswith("ped") and c.info["v_target"] > 5.0
+
+
+def test_walker_beside_the_ego_body_does_not_hold_it():
+    # stopped at a crosswalk, a walker passes beside the body (behind the front bumper): it is no
+    # reason to stay (the 12-02 group cases: the ego waited and the next walkers hit its side)
+    pl = make()
+    c = pl.plan((0.0, 0.0, 0.0, 0.0), objs9(walker(5, 0.5, 2.6, vy=1.25)), now=0.0)
+    assert not c.info["reason"].startswith("ped")
+
+
+def test_walker_moving_away_from_the_corridor_is_not_braked_for():
+    pl = make()
+    c = pl.plan((0.0, 0.0, 0.0, 5.5), objs9(walker(5, 25.0, 3.0, vy=1.25)), now=0.0)
+    assert not c.info["reason"].startswith("ped")
+
+
+def test_walker_heading_into_the_lane_ahead_is_still_braked_for():
+    pl = make()
+    c = pl.plan((0.0, 0.0, 0.0, 5.5), objs9(walker(5, 25.0, 4.0, vy=-1.25)), now=0.0)
+    assert c.info["reason"] in ("ped_slow", "ped_stop")
