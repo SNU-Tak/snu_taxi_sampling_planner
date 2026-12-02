@@ -37,8 +37,10 @@ class Params:
     edge_soft: float = 0.6            # [m] footprint (corners + side midpoints) closer than this costs
     w_edge: float = 400.0             # per (m below edge_soft)^2 per second: 0.2 m from the edge for
                                       # 3 s costs 192, more than 3 s within `clearance` of a car (90)
-    edge_hard: float = 0.1            # [m] never planned closer (tracking error); less when the ego
-                                      # already is closer (a bay / shoulder start), 0.2 blocked G4 D1 0.6
+    edge_hard: float = 0.0            # [m] never planned closer; less when the ego already is closer.
+                                      # 0 = corners on the road (as before): 0.1 removed the squeeze past
+                                      # an invading oncoming car on the G4 curve (stopped, hit, 12-02),
+                                      # 0.2 blocked G4 D1 0.6 (11-30). The soft cost does the rest.
     clearance: float = 1.0            # lateral distance below which proximity is penalised [m]
     # 0.5 m steps, 0.25 m within 1 m of the centre (squeezing between an invading oncoming car and
     # parked cars needs the finer offsets, 2026-11-30 G2 D1 0.6 m)

@@ -27,9 +27,9 @@ offline map lane (주행 가능 영역)        ─┘                           
    각 후보는 현재 (d, d′, d″)에서 목표 오프셋까지 quintic 다항식이고, 길이는 max(8 s × v_nom, 40 m)입니다.
 3. **실현성**: 곡률 |κ| ≤ 0.9 × 0.46 1/m, 차체 footprint 네 모서리가 주행 가능 영역(`drivable.py`) 안.
    도로 끝(2026-12-02): Driving·Shoulder·Parking 차선을 합친 영역의 바깥 가장자리(연석·보도·잔디)까지 거리를
-   차체 모서리와 옆면 중점에서 잽니다(차선 사이 경계는 가장자리가 아님). 경로의 모든 시점에서 `edge_hard`(0.1 m) 이상
-   떨어져야 하고(지금 이미 더 가까우면 그만큼 완화), `edge_soft`(0.6 m)보다 가까우면 `w_edge`(400)·(부족한 거리)²·시간을
-   비용에 더합니다. 가장자리 0.2 m에 3 s 붙는 경로가 차량 1 m 안에 3 s 머무는 경로(90)보다 비쌉니다.
+   차체 모서리와 옆면 중점에서 잽니다(차선 사이 경계는 가장자리가 아님). `edge_soft`(0.6 m)보다 가까우면
+   `w_edge`(400)·(부족한 거리)²·시간을 비용에 더합니다. 필수 여유 `edge_hard`는 0 m(모서리가 도로 안)입니다:
+   0.1 m로 두면 곡선(G4)에서 침범 대향차를 피해 가장자리 쪽으로 비키는 경로가 사라져 멈춘 채 받혔습니다(12-02). 가장자리 0.2 m에 3 s 붙는 경로가 차량 1 m 안에 3 s 머무는 경로(90)보다 비쌉니다.
 4. **충돌 검사** (`collision.py`): 물체를 등속으로 예측해 같은 시각끼리 박스 대 박스로 검사합니다.
    경로 근처(|d| ≤ 8 m)에서 도로 방향(±45°, 양방향)으로 움직이는 차량은 기준선 Frenet 좌표에서 등속(s 방향 속도와
    옆 방향 속도 유지)으로 예측해 커브를 따라가고, 가로지르는 차·보행자는 직선 등속입니다(`road_prediction`).
@@ -79,7 +79,7 @@ offline map lane (주행 가능 영역)        ─┘                           
 | `road_prediction` | true | 도로 따라가는 예측 (위 4) |
 | `ped_range`, `v_ped`, `ped_standoff` | 30 m, 2.78 m/s, 7 m | 도로 위 보행자 감속·정지 (위 7) |
 | `ped_corridor`, `ped_clear_margin_s`, `ped_commit_decel`, `ped_start_speed` | 0.5 m, 0.5 s, 3 m/s², 1.25 m/s | 보행자 규칙을 쓸지 (위 7, Params만) |
-| `edge_soft`, `w_edge`, `edge_hard` | 0.6 m, 400, 0.1 m | 도로 끝 비용·최소 여유 (위 3, Params만) |
+| `edge_soft`, `w_edge`, `edge_hard` | 0.6 m, 400, 0 m | 도로 끝 비용·최소 여유 (위 3, Params만) |
 | `rear_merge`, `rear_headway_s`, `rear_gap` | true, 1 s, 2 m | 뒤에서 오는 차에 대한 합류 간격 (위 4, Params만) |
 | `object_range`, `object_range_front_scale`, `object_range_max` | 50 m, 2, 64 m | 쓰는 물체 범위 (PlanT 타원 ∩ ego 중심 원) |
 | `decision_hz` | 5 | 결정 주기 |
