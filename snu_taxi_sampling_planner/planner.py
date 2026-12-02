@@ -108,6 +108,8 @@ class Params:
     rear_merge: bool = True
     rear_headway_s: float = 1.0       # [s]
     rear_gap: float = 2.0             # [m]
+    rear_merge_dd: float = 0.25       # [m] a path counts as moving toward such a vehicle when it comes
+                                      # this much closer to its lateral position than the ego is now
     road_prediction: bool = True
     road_angle_deg: float = 45.0
     road_max_d: float = 8.0           # [m]
@@ -285,11 +287,28 @@ class SamplingPlanner:
         committed = (v * v / (2.0 * p.ped_commit_decel) > gap - p.ped_radius) & (t_in > 0.0)
         peds_on_road = peds[ahead & conflict & ~committed]
         half_l, half_w = 0.5 * p.ego_length + p.margin_lon, 0.5 * p.ego_width + p.margin_lat
+        first_hit, near_time = check_paths(paths, t, avoid[:, :7], half_l, half_w, p.clearance,
+                                           p.horizon_s, np.diff(t, axis=1), self._road(avoid))
+        # traffic from behind a lateral move must yield to: only paths that move toward it (a lane
+        # change, leaving a bay). Staying in the lane while a car merges in from behind is its job;
+        # stopping for it got the ego rear-ended (J17 dt +1.5, smoke 12-02): the rear-threat escape
+        # below handles that case.
         merge_rows = self._merge_threats(d0)
         extra_merge = int(len(merge_rows))
-        chk = np.concatenate([avoid, merge_rows], 0)        # path checks: + traffic a merge must yield to
-        first_hit, near_time = check_paths(paths, t, chk[:, :7], half_l, half_w, p.clearance,
-                                           p.horizon_s, np.diff(t, axis=1), self._road(chk))
+        merge_mask = np.zeros((n_cand, 0), dtype=bool)
+        if len(merge_rows):
+            # a path moves toward the vehicle if it comes laterally closer to its lane than the ego
+            # is now (by rear_merge_dd)
+            now_gap = np.abs(d0 - merge_rows[:, 8])                                       # (M,)
+            closest = np.abs(paths["d"][:, :, None] - merge_rows[None, None, :, 8]).min(1)  # (N, M)
+            merge_mask = closest < now_gap[None, :] - p.rear_merge_dd
+            for j in range(len(merge_rows)):
+                rows_j = merge_rows[j:j + 1]
+                hit_j, _ = check_paths(paths, t, rows_j[:, :7], half_l, half_w, 0.0, p.horizon_s,
+                                       np.diff(t, axis=1), self._road(rows_j))
+                hit_j = np.where(merge_mask[:, j], hit_j, -1)
+                both = (first_hit >= 0) & (hit_j >= 0)
+                first_hit = np.where(both, np.minimum(first_hit, hit_j), np.maximum(first_hit, hit_j))
         free = np.where(first_hit >= 0, paths["arc"][np.arange(n_cand), np.maximum(first_hit, 0)], np.inf)
 
         cost = (p.w_offset * paths["d_target"] ** 2
@@ -300,20 +319,33 @@ class SamplingPlanner:
         squeeze = False
         if not clear.any() and ok.any() and p.margin_lat_tight < p.margin_lat:
             # nothing clear with the full side margin: try the tight one, passed slowly
-            hit_t, _ = check_paths(paths, t, chk[:, :7], half_l, 0.5 * p.ego_width + p.margin_lat_tight,
-                                   p.clearance, p.horizon_s, np.diff(t, axis=1), self._road(chk))
+            hit_t, _ = check_paths(paths, t, avoid[:, :7], half_l, 0.5 * p.ego_width + p.margin_lat_tight,
+                                   p.clearance, p.horizon_s, np.diff(t, axis=1), self._road(avoid))
+            for j in range(len(merge_rows)):                 # the merge yield holds when squeezing too
+                rows_j = merge_rows[j:j + 1]
+                hit_j, _ = check_paths(paths, t, rows_j[:, :7], half_l,
+                                       0.5 * p.ego_width + p.margin_lat_tight, 0.0, p.horizon_s,
+                                       np.diff(t, axis=1), self._road(rows_j))
+                hit_t = np.where(merge_mask[:, j] & (hit_j >= 0) & ((hit_t < 0) | (hit_j < hit_t)), hit_j, hit_t)
             clear_t = ok & (hit_t < 0)
             if clear_t.any():
                 squeeze, clear = True, clear_t
                 free = np.where(clear_t, np.inf, free)
+        pool = ok                         # blocked: candidates to wait on (see below)
+        if merge_mask.shape[1]:
+            keep = ok & ~merge_mask.any(1)
+            if keep.any():
+                pool = keep
         if clear.any():
             i = int(np.argmin(np.where(clear, cost, np.inf)))
             state = "squeeze" if squeeze else "clear"
         elif ok.any():
             # Every feasible path collides: take the cheapest (normally the own lane) and stop
             # before its first collision. The path that runs longest would often be a swerve into
-            # the opposite lane that ends in front of oncoming traffic.
-            i = int(np.argmin(np.where(ok, cost, np.inf)))
+            # the opposite lane that ends in front of oncoming traffic. While traffic from behind
+            # has to pass first, wait on a path that does not edge toward it (leaving a bay: no
+            # creeping out with the nose into the lane, 12-02).
+            i = int(np.argmin(np.where(pool, cost, np.inf)))
             state = "blocked"
         else:                             # nothing feasible (e.g. starting off the map): hold the lane
             i = int(np.argmin(np.abs(paths["d_target"]) + 1e-3 * cost))
@@ -329,7 +361,7 @@ class SamplingPlanner:
             movers = np.concatenate([avoid, self.rear], 0)
             movers = movers[np.hypot(movers[:, 3], movers[:, 4]) >= p.v_moving]
             t_stop, i_stop = -np.inf, i
-            for j in np.argsort(np.where(ok, cost, np.inf))[:int(ok.sum())]:
+            for j in np.argsort(np.where(pool, cost, np.inf))[:int(pool.sum())]:
                 tj = self._stop_hit_time(paths, j, v, movers, free[j] - p.standoff)
                 if tj > t_stop:
                     t_stop, i_stop = tj, int(j)

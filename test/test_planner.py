@@ -377,8 +377,10 @@ def bay_departure(bus_x0, steps):
 def test_leaving_a_bay_waits_for_the_buses_from_behind():
     for bx, c in bay_departure(-20.0, range(0, 40, 4)):
         if bx - 20.0 + 6.0 < 0.0:                     # the second bus's front is still behind the ego
-            assert c.accel <= 0.05, (bx, c.info)
+            # waits in the bay: blocked, on a path that stays in the bay (it may creep straight
+            # toward the car ahead, never edge toward the lane)
             assert c.info["state"].startswith("blocked"), (bx, c.info)
+            assert c.info["target_d"] <= -2.75 or c.accel <= 0.05, (bx, c.info)
 
 
 def test_leaving_a_bay_merges_once_the_buses_are_past():
@@ -477,3 +479,11 @@ def test_slow_walker_on_the_road_is_assumed_to_speed_up():
     pl = make()
     c = pl.plan((0.0, 0.0, 0.0, 5.7), objs9(walker(5, 11.0, -4.1, vy=0.8)), now=0.0)
     assert c.info["reason"] in ("ped_slow", "ped_stop")
+
+
+def test_a_car_merging_in_from_behind_does_not_stop_the_ego_in_its_lane():
+    # J17 dt +1.5 (smoke 12-02): a car from a side road behind-left merges into the ego lane; the
+    # merge check must not block the ego's own lane (it stopped and was rear-ended)
+    pl = make()
+    c = pl.plan((0.0, 0.0, 0.0, 5.6), objs(car(2, -6.0, 4.0, vx=5.0, vy=-1.5)), now=0.0)
+    assert not c.info["state"].startswith("blocked") and c.accel > -1.0
