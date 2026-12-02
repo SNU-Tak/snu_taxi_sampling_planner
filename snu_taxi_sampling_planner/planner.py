@@ -92,7 +92,7 @@ class Params:
     ped_clear_margin_s: float = 0.5   # [s]
     ped_commit_decel: float = 3.0     # [m/s^2]
     ped_radius: float = 0.3           # [m]
-    ped_start_speed: float = 1.25     # [m/s] assumed for a walker standing on the road
+    ped_start_speed: float = 1.25     # [m/s] at least this toward the corridor unless walking away
     # side / rear traffic (user 2026-12-01, junction rear / side merges): same-direction vehicles
     # alongside (overlapping along the road, any lateral distance) go into the normal collision
     # check; those behind only trigger escape when the chosen path at cruise timing would be hit by
@@ -274,8 +274,11 @@ class SamplingPlanner:
             ahead &= self.drivable.contains(peds[:, 0], peds[:, 1])
         lat = np.abs(peds[:, 8] - d0) - (0.5 * p.ego_width + p.ped_corridor)
         toward = -np.sign(peds[:, 8] - d0) * peds[:, 12]      # lateral speed toward the corridor
-        standing = np.hypot(peds[:, 3], peds[:, 4]) < 0.3
-        toward = np.where(standing, p.ped_start_speed, toward)  # may set off toward us any moment
+        # unless clearly walking away, assume at least ped_start_speed toward the corridor: a walker
+        # standing may set off, a slow one may speed up (P302 dash ttc 0.5 walks 0.8 m/s across the
+        # bay, then runs at 3.5 m/s; at 0.8 m/s it looked like the ego would be gone first, 12-02)
+        away = toward < -0.3
+        toward = np.where(away, toward, np.maximum(toward, p.ped_start_speed))
         t_in = np.where(lat <= 0.0, 0.0, np.where(toward > 0.1, lat / np.maximum(toward, 0.1), np.inf))
         t_clear = (peds[:, 7] - s0 + front + p.ped_radius) / max(v, 0.1)
         conflict = t_in < t_clear + p.ped_clear_margin_s

@@ -469,3 +469,11 @@ def test_walker_heading_into_the_lane_ahead_is_still_braked_for():
     pl = make()
     c = pl.plan((0.0, 0.0, 0.0, 5.5), objs9(walker(5, 25.0, 4.0, vy=-1.25)), now=0.0)
     assert c.info["reason"] in ("ped_slow", "ped_stop")
+
+
+def test_slow_walker_on_the_road_is_assumed_to_speed_up():
+    # P302 dash (12-02): 0.8 m/s across the parking lane toward the ego lane, 11 m ahead; at 0.8 m/s
+    # the ego would clear first (3.3 s vs 2.3 + 0.5 s), at 1.25 m/s (the floor, 2.1 s) it would not
+    pl = make()
+    c = pl.plan((0.0, 0.0, 0.0, 5.7), objs9(walker(5, 11.0, -4.1, vy=0.8)), now=0.0)
+    assert c.info["reason"] in ("ped_slow", "ped_stop")
