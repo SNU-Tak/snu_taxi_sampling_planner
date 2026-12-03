@@ -31,9 +31,16 @@ class Params:
     margin_lat_tight: float = 0.2     # when nothing is clear with margin_lat: retry with this and pass
     v_squeeze: float = 3.0            # at most this fast [m/s] (G2 D1 0.6 m: invading oncoming car
                                       # and parked cars leave 3.2 m, margin_lat needs 2.7 m + lattice steps)
-    edge_margin: float = 0.2          # paths with a corner within this of the drivable edge cost
-    w_edge: float = 20.0              # w_edge extra (a d = 4 m overtake at B301 put a corner 0.3 m off
-                                      # the road, 2026-11-30); a hard limit blocked G4 D1 0.6 m
+    # road edge (user 2026-12-02: the ego hugged the curb to keep away from a bus, Bicee B / B301 dt
+    # -6; the old flat cost 20 within 0.2 m lost to w_close). The edge is the outer edge of all
+    # drivable lanes together (Driving + Shoulder + Parking), not the line between two lanes.
+    edge_soft: float = 0.6            # [m] footprint (corners + side midpoints) closer than this costs
+    w_edge: float = 400.0             # per (m below edge_soft)^2 per second: 0.2 m from the edge for
+                                      # 3 s costs 192, more than 3 s within `clearance` of a car (90)
+    edge_hard: float = 0.0            # [m] never planned closer; less when the ego already is closer.
+                                      # 0 = corners on the road (as before): 0.1 removed the squeeze past
+                                      # an invading oncoming car on the G4 curve (stopped, hit, 12-02),
+                                      # 0.2 blocked G4 D1 0.6 (11-30). The soft cost does the rest.
     clearance: float = 1.0            # lateral distance below which proximity is penalised [m]
     # 0.5 m steps, 0.25 m within 1 m of the centre (squeezing between an invading oncoming car and
     # parked cars needs the finer offsets, 2026-11-30 G2 D1 0.6 m)
@@ -77,6 +84,17 @@ class Params:
     ped_range: float = 30.0           # [m] along the route, ahead of the ego centre
     v_ped: float = 2.78               # 10 km/h [m/s]
     ped_standoff: float = 7.0         # [m] front bumper to the pedestrian centre
+    # (user 2026-12-02: the ego braked or stopped on the crosswalk when someone set off while it was
+    # already crossing; stopped there, the next walkers walked into its side.) The rule applies only
+    # to a walker ahead of the front bumper that reaches the ego's corridor (half width + ped_corridor)
+    # before the ego's rear bumper has cleared its line + ped_clear_margin_s, and not when the ego
+    # could stop before that line only harder than ped_commit_decel (unless the walker already is in
+    # the corridor). The collision check still sees every walker.
+    ped_corridor: float = 0.5         # [m] beside the ego body
+    ped_clear_margin_s: float = 0.5   # [s]
+    ped_commit_decel: float = 3.0     # [m/s^2]
+    ped_radius: float = 0.3           # [m]
+    ped_start_speed: float = 1.25     # [m/s] at least this toward the corridor unless walking away
     # side / rear traffic (user 2026-12-01, junction rear / side merges): same-direction vehicles
     # alongside (overlapping along the road, any lateral distance) go into the normal collision
     # check; those behind only trigger escape when the chosen path at cruise timing would be hit by
@@ -84,6 +102,16 @@ class Params:
     alongside_m: float = 1.0          # [m] beyond bumper-to-bumper overlap that still counts as alongside
     rear_threat: bool = True
     rear_ttc: float = 3.0             # [s] a rear hit predicted later than this is left to the follower
+    # merging in front of traffic from behind (user 2026-12-02: leaving a bus bay the ego pulled out
+    # in front of buses, 4 collisions): a vehicle behind that is not in the ego's own corridor (the
+    # lane it would enter) goes into every path's collision check, predicted rear_headway_s + rear_gap
+    # further ahead (gap acceptance: it keeps at least that headway without braking). One already in
+    # the ego's corridor is its follower and stays out (as before).
+    rear_merge: bool = True
+    rear_headway_s: float = 1.0       # [s]
+    rear_gap: float = 2.0             # [m]
+    rear_merge_dd: float = 0.25       # [m] a path counts as moving toward such a vehicle when it comes
+                                      # this much closer to its lateral position than the ego is now
     road_prediction: bool = True
     road_angle_deg: float = 45.0
     road_max_d: float = 8.0           # [m]
@@ -110,6 +138,8 @@ class SamplingPlanner:
     def __init__(self, params=None, drivable=None):
         self.p = params or Params()
         self.drivable = drivable
+        if drivable is not None:
+            drivable.clearance(0.0, 0.0)          # build the edge-distance field now, not in a cycle
         self.ref = None
         self.prev_target = 0.0
         self.last_moving = {}             # object id -> last time it moved [s]
@@ -169,6 +199,26 @@ class SamplingPlanner:
         self.rear = np.asarray(rear, float).reshape(-1, 15)
         return np.asarray(avoid, float).reshape(-1, 15), np.asarray(follow, float).reshape(-1, 15)
 
+    def _merge_threats(self, d0):
+        """Moving vehicles behind (self.rear) outside the ego's own corridor, moved
+        rear_headway_s * v + rear_gap ahead along their motion (a merge must leave them that gap)."""
+        p = self.p
+        rows = self.rear
+        if not p.rear_merge or not len(rows):
+            return np.zeros((0, 15))
+        speed = np.hypot(rows[:, 3], rows[:, 4])
+        rows = rows[(speed >= p.v_moving)
+                    & (np.abs(rows[:, 8] - d0) >= 0.5 * (p.ego_width + rows[:, 6]))]
+        if not len(rows):
+            return rows
+        rows = rows.copy()
+        speed = np.hypot(rows[:, 3], rows[:, 4])
+        lead = p.rear_headway_s * speed + p.rear_gap                    # [m] along its motion
+        rows[:, 0] += rows[:, 3] / speed * lead
+        rows[:, 1] += rows[:, 4] / speed * lead
+        rows[:, 7] += lead * np.sign(rows[:, 9])                        # Frenet s (road prediction)
+        return rows
+
     def _road(self, rows):
         """Frenet prediction input for check_paths (see collision.predict)."""
         return self.ref, rows[:, [10, 7, 8, 11, 12, 13]]
@@ -192,18 +242,23 @@ class SamplingPlanner:
         paths = candidate_paths(self.ref, s0, d0, dd0, p.d_targets, lengths, horizon_m)
         n_cand = len(paths["d_target"])
 
-        # feasibility: curvature and footprint on the drivable area
+        vlimit, _, t = speed_profile(paths["kappa"], paths["arc"], v, p.v_nom, p.a_up, p.a_brake, p.a_lat)
+        # feasibility: curvature and footprint on the drivable area, clear of the road edge
         ok = np.abs(paths["kappa"]).max(1) <= p.kappa_max
-        near_edge = np.zeros(n_cand, dtype=bool)
+        edge_cost = np.zeros(n_cand)
         if self.drivable is not None:
             corners = footprint_corners(paths["x"], paths["y"], paths["yaw"],
-                                        0.5 * p.ego_length, 0.5 * p.ego_width)
+                                        0.5 * p.ego_length, 0.5 * p.ego_width)       # (N, K, 4, 2)
+            pts = np.concatenate([corners, 0.5 * (corners + np.roll(corners, -1, axis=2))], 2)
             ok &= self.drivable.contains(corners[..., 0], corners[..., 1]).all((1, 2))
-            wide = footprint_corners(paths["x"], paths["y"], paths["yaw"],
-                                     0.5 * p.ego_length, 0.5 * p.ego_width + p.edge_margin)
-            near_edge = ~self.drivable.contains(wide[..., 0], wide[..., 1]).all((1, 2))
-
-        vlimit, _, t = speed_profile(paths["kappa"], paths["arc"], v, p.v_nom, p.a_up, p.a_brake, p.a_lat)
+            dist = self.drivable.clearance(pts[..., 0], pts[..., 1]).min(2)            # (N, K)
+            need = min(p.edge_hard, max(0.0, float(dist[0, 0]) - 0.05))
+            ok &= dist[:, 1:].min(1) >= need
+            dt_k = np.diff(np.minimum(t, p.horizon_s), axis=1)
+            edge_cost = p.w_edge * (np.maximum(0.0, p.edge_soft - dist[:, 1:]) ** 2 * dt_k).sum(1)
+            extra_edge = round(float(dist[0, 0]), 2)
+        else:
+            extra_edge = None
         objects = np.asarray(objects, dtype=np.float64)
         objects = objects.reshape(-1, objects.shape[-1] if objects.size else 9)
         if objects.shape[1] == 8:                                   # no class column: vehicles
@@ -216,42 +271,90 @@ class SamplingPlanner:
         avoid, follow = self.classify(s0, objects, now)
         # pedestrians on the road ahead (the drivable area, crosswalks included)
         peds = avoid[avoid[:, 14] > 0.5]
-        ahead = (peds[:, 7] - s0 > 0.0) & (peds[:, 7] - s0 <= p.ped_range)
+        front = 0.5 * p.ego_length
+        gap = peds[:, 7] - s0 - front                         # walker ahead of the front bumper [m]
+        ahead = (gap > -p.ped_radius) & (peds[:, 7] - s0 <= p.ped_range)
         if self.drivable is not None and len(peds):
             ahead &= self.drivable.contains(peds[:, 0], peds[:, 1])
-        peds_on_road = peds[ahead]
+        lat = np.abs(peds[:, 8] - d0) - (0.5 * p.ego_width + p.ped_corridor)
+        toward = -np.sign(peds[:, 8] - d0) * peds[:, 12]      # lateral speed toward the corridor
+        # unless clearly walking away, assume at least ped_start_speed toward the corridor: a walker
+        # standing may set off, a slow one may speed up (P302 dash ttc 0.5 walks 0.8 m/s across the
+        # bay, then runs at 3.5 m/s; at 0.8 m/s it looked like the ego would be gone first, 12-02)
+        away = toward < -0.3
+        toward = np.where(away, toward, np.maximum(toward, p.ped_start_speed))
+        t_in = np.where(lat <= 0.0, 0.0, np.where(toward > 0.1, lat / np.maximum(toward, 0.1), np.inf))
+        t_clear = (peds[:, 7] - s0 + front + p.ped_radius) / max(v, 0.1)
+        conflict = t_in < t_clear + p.ped_clear_margin_s
+        committed = (v * v / (2.0 * p.ped_commit_decel) > gap - p.ped_radius) & (t_in > 0.0)
+        peds_on_road = peds[ahead & conflict & ~committed]
         half_l, half_w = 0.5 * p.ego_length + p.margin_lon, 0.5 * p.ego_width + p.margin_lat
         first_hit, near_time = check_paths(paths, t, avoid[:, :7], half_l, half_w, p.clearance,
                                            p.horizon_s, np.diff(t, axis=1), self._road(avoid))
+        # traffic from behind a lateral move must yield to: only paths that move toward it (a lane
+        # change, leaving a bay). Staying in the lane while a car merges in from behind is its job;
+        # stopping for it got the ego rear-ended (J17 dt +1.5, smoke 12-02): the rear-threat escape
+        # below handles that case.
+        merge_rows = self._merge_threats(d0)
+        extra_merge = int(len(merge_rows))
+        merge_mask = np.zeros((n_cand, 0), dtype=bool)
+        if len(merge_rows):
+            # a path moves toward the vehicle if it comes laterally closer to its lane than the ego
+            # is now (by rear_merge_dd)
+            now_gap = np.abs(d0 - merge_rows[:, 8])                                       # (M,)
+            closest = np.abs(paths["d"][:, :, None] - merge_rows[None, None, :, 8]).min(1)  # (N, M)
+            merge_mask = closest < now_gap[None, :] - p.rear_merge_dd
+            for j in range(len(merge_rows)):
+                rows_j = merge_rows[j:j + 1]
+                hit_j, _ = check_paths(paths, t, rows_j[:, :7], half_l, half_w, 0.0, p.horizon_s,
+                                       np.diff(t, axis=1), self._road(rows_j))
+                hit_j = np.where(merge_mask[:, j], hit_j, -1)
+                both = (first_hit >= 0) & (hit_j >= 0)
+                first_hit = np.where(both, np.minimum(first_hit, hit_j), np.maximum(first_hit, hit_j))
         free = np.where(first_hit >= 0, paths["arc"][np.arange(n_cand), np.maximum(first_hit, 0)], np.inf)
 
         cost = (p.w_offset * paths["d_target"] ** 2
                 + p.w_switch * (paths["d_target"] - self.prev_target) ** 2
                 + p.w_length / (paths["length"] / max(v, 2.0))
-                + p.w_close * near_time + p.w_edge * near_edge)
+                + p.w_close * near_time + edge_cost)
         clear = ok & np.isinf(free)
         squeeze = False
         if not clear.any() and ok.any() and p.margin_lat_tight < p.margin_lat:
             # nothing clear with the full side margin: try the tight one, passed slowly
             hit_t, _ = check_paths(paths, t, avoid[:, :7], half_l, 0.5 * p.ego_width + p.margin_lat_tight,
                                    p.clearance, p.horizon_s, np.diff(t, axis=1), self._road(avoid))
+            for j in range(len(merge_rows)):                 # the merge yield holds when squeezing too
+                rows_j = merge_rows[j:j + 1]
+                hit_j, _ = check_paths(paths, t, rows_j[:, :7], half_l,
+                                       0.5 * p.ego_width + p.margin_lat_tight, 0.0, p.horizon_s,
+                                       np.diff(t, axis=1), self._road(rows_j))
+                hit_t = np.where(merge_mask[:, j] & (hit_j >= 0) & ((hit_t < 0) | (hit_j < hit_t)), hit_j, hit_t)
             clear_t = ok & (hit_t < 0)
             if clear_t.any():
                 squeeze, clear = True, clear_t
                 free = np.where(clear_t, np.inf, free)
+        pool = ok                         # blocked: candidates to wait on (see below)
+        if merge_mask.shape[1]:
+            keep = ok & ~merge_mask.any(1)
+            if keep.any():
+                pool = keep
         if clear.any():
             i = int(np.argmin(np.where(clear, cost, np.inf)))
             state = "squeeze" if squeeze else "clear"
         elif ok.any():
             # Every feasible path collides: take the cheapest (normally the own lane) and stop
             # before its first collision. The path that runs longest would often be a swerve into
-            # the opposite lane that ends in front of oncoming traffic.
-            i = int(np.argmin(np.where(ok, cost, np.inf)))
+            # the opposite lane that ends in front of oncoming traffic. While traffic from behind
+            # has to pass first, wait on a path that does not edge toward it (leaving a bay: no
+            # creeping out with the nose into the lane, 12-02).
+            i = int(np.argmin(np.where(pool, cost, np.inf)))
             state = "blocked"
         else:                             # nothing feasible (e.g. starting off the map): hold the lane
             i = int(np.argmin(np.abs(paths["d_target"]) + 1e-3 * cost))
             state = "infeasible"
-        mode, extra = None, {}            # None: cruise logic; "escape" / "evade": profile of mode_t
+        mode, extra = None, {"edge": extra_edge}   # mode None: cruise logic; "escape" / "evade"
+        if extra_merge:
+            extra["merge_threats"] = extra_merge
         evade_free = np.inf               # evade: arc to the first static obstacle on the path
         if state == "blocked" and p.escape and not len(peds_on_road):
             # stop on the cheapest path whose stop (standoff before its first collision) is not
@@ -260,7 +363,7 @@ class SamplingPlanner:
             movers = np.concatenate([avoid, self.rear], 0)
             movers = movers[np.hypot(movers[:, 3], movers[:, 4]) >= p.v_moving]
             t_stop, i_stop = -np.inf, i
-            for j in np.argsort(np.where(ok, cost, np.inf))[:int(ok.sum())]:
+            for j in np.argsort(np.where(pool, cost, np.inf))[:int(pool.sum())]:
                 tj = self._stop_hit_time(paths, j, v, movers, free[j] - p.standoff)
                 if tj > t_stop:
                     t_stop, i_stop = tj, int(j)
