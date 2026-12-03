@@ -92,7 +92,9 @@ class Params:
     # the corridor). The collision check still sees every walker.
     ped_corridor: float = 0.5         # [m] beside the ego body
     ped_clear_margin_s: float = 0.5   # [s]
-    ped_commit_decel: float = 3.0     # [m/s^2]
+    ped_commit_decel: float = 6.0     # [m/s^2] only when even this hard braking cannot stop before the
+                                      # walker's line does the ego go on (3.0 let a walker hesitating at
+                                      # the curb 4.7 m ahead run into it: P06 hesitate ttc 1, 12-03)
     ped_radius: float = 0.3           # [m]
     ped_start_speed: float = 1.25     # [m/s] at least this toward the corridor unless walking away
     # side / rear traffic (user 2026-12-01, junction rear / side merges): same-direction vehicles

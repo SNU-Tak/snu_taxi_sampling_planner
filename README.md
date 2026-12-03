@@ -61,8 +61,8 @@ offline map lane (주행 가능 영역)        ─┘                           
    있고, ego 통로(차폭/2 + `ped_corridor` 0.5 m)에 들어오는 시각이 ego 뒤 범퍼가 그 보행자 선을 빠져나가는 시각 +
    `ped_clear_margin_s`(0.5 s)보다 이르면 `v_ped`(10 km/h) 이하로 감속하고, 앞 범퍼가 보행자 `ped_standoff`(7 m) 앞에
    서도록 정지 envelope을 겁니다. 멀어지는 중이 아니면 보행자가 최소 `ped_start_speed`(1.25 m/s)로 다가온다고 봅니다(서 있다가 출발, 걷다가 뛰기).
-   이미 `ped_commit_decel`(3 m/s²)로도 그 선 앞에 설 수 없으면(횡단보도에 들어선 뒤 출발한 보행자) 규칙을 쓰지 않고
-   지나갑니다(보행자가 이미 통로 안이면 예외). 보도 위 보행자와 위 조건 밖의 보행자는 일반 충돌 검사만 받습니다.
+   급제동 `ped_commit_decel`(6 m/s²)로도 그 선 앞에 설 수 없으면 규칙을 쓰지 않고 지나갑니다(보행자가 이미 통로 안이면
+   예외). 3 m/s²로 두었더니 차선 끝에서 망설이던 보행자가 4.7 m 앞에서 뛰어들어 부딪혔습니다(12-03). 보도 위 보행자와 위 조건 밖의 보행자는 일반 충돌 검사만 받습니다.
    횡단보도 위치는 쓰지 않습니다(2026-12-02: 횡단 중 감속·정지 → 서 있는 차 옆을 다음 보행자가 침).
 8. **추종**: 선택한 경로에 pure pursuit(`snu_taxi_actuation.tracking.track`) → κ.
 
@@ -79,7 +79,7 @@ offline map lane (주행 가능 영역)        ─┘                           
 | `evade_margin` | 0.5 s | horizon 축소 경로를 고르는 최소 이득 (위 6) |
 | `road_prediction` | true | 도로 따라가는 예측 (위 4) |
 | `ped_range`, `v_ped`, `ped_standoff` | 30 m, 2.78 m/s, 7 m | 도로 위 보행자 감속·정지 (위 7) |
-| `ped_corridor`, `ped_clear_margin_s`, `ped_commit_decel`, `ped_start_speed` | 0.5 m, 0.5 s, 3 m/s², 1.25 m/s | 보행자 규칙을 쓸지 (위 7, Params만) |
+| `ped_corridor`, `ped_clear_margin_s`, `ped_commit_decel`, `ped_start_speed` | 0.5 m, 0.5 s, 6 m/s², 1.25 m/s | 보행자 규칙을 쓸지 (위 7, Params만) |
 | `edge_soft`, `w_edge`, `edge_hard` | 0.6 m, 400, 0 m | 도로 끝 비용·최소 여유 (위 3, Params만) |
 | `rear_merge`, `rear_headway_s`, `rear_gap` | true, 1 s, 2 m | 뒤에서 오는 차에 대한 합류 간격 (위 4, Params만) |
 | `object_range`, `object_range_front_scale`, `object_range_max` | 50 m, 2, 64 m | 쓰는 물체 범위 (PlanT 타원 ∩ ego 중심 원) |
@@ -110,7 +110,7 @@ python3 -m pytest -q test               # ROS 노드 없이 도는 순수 로직
 |---|---|---|---|
 | 1. 경량 재작성 | `1d45fe5` (11-24) | lab MPPI를 대체하는 Python 샘플링 planner: Frenet lattice 63개, 시간 정렬 박스 충돌 검사, 비용 선택, pure pursuit, 공유 구동 층 | 공개용 baseline |
 | 2. 평가 세트 v1 | `1be794e`, `d445d8c` (12-01) | escape·evade, 도로 방향 차량 Frenet 예측, 막힘 시 받히지 않는 정지 위치, 0.2 m 좁은 틈 재검사, 보행자 10 km/h·7 m 정지, 옆 합류 차 충돌 검사, 뒤차 3 s escape, 물체 범위를 PlanT v9과 같게 | 교차로·보행자·버스·직선 시나리오 211개 |
-| 3. 평가 세트 v2 | PR #1 `a8a173f` (12-03) | 보행자 규칙을 통로 진입 시점·정지 가능 여부로 판단, 도로 끝 연속 비용, 뒤에서 오는 차에 대한 합류 간격 | 12-01 전체 평가 영상: 횡단보도 위 정지, 연석에 붙기, 정류장 출발 시 버스 앞 합류 |
+| 3. 평가 세트 v2 | PR #1 `a8a173f` (12-03), 보행자 진행 기준 6 m/s² (12-03) | 보행자 규칙을 통로 진입 시점·정지 가능 여부로 판단, 도로 끝 연속 비용, 뒤에서 오는 차에 대한 합류 간격 | 12-01 전체 평가 영상: 횡단보도 위 정지, 연석에 붙기, 정류장 출발 시 버스 앞 합류 |
 
 ## 알려진 한계
 
