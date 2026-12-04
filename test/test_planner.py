@@ -487,3 +487,11 @@ def test_a_car_merging_in_from_behind_does_not_stop_the_ego_in_its_lane():
     pl = make()
     c = pl.plan((0.0, 0.0, 0.0, 5.6), objs(car(2, -6.0, 4.0, vx=5.0, vy=-1.5)), now=0.0)
     assert not c.info["state"].startswith("blocked") and c.accel > -1.0
+
+
+def test_walker_hesitating_at_the_curb_close_ahead_is_braked_for_hard():
+    # P06 hesitate ttc 1 (full run 12-03): a walker standing at the lane edge 4.7 m ahead of the bumper at
+    # 5.55 m/s; it cannot be stopped for at 3 m/s^2 but can at 6: brake, do not drive on past it
+    pl = make()
+    c = pl.plan((0.0, 1.1, 0.0, 5.55), objs9(walker(5, 3.63 / 2 + 4.7, -2.05)), now=0.0)
+    assert c.info["reason"] == "ped_stop" and c.info["v_target"] == 0.0
