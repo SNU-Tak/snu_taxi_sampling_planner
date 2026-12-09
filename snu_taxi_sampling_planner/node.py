@@ -6,6 +6,8 @@ into wheel angles. Started by snu_taxi_ad_carla.launch.py with planner:=sampling
 """
 import json
 import math
+import os
+import time
 
 import numpy as np
 import rclpy
@@ -78,7 +80,7 @@ class SamplingPlannerNode(Node):
             PlannerCommand, p("command_topic", f"/planning/{ego}/command"), 10)
         self.status_pub = self.create_publisher(String, f"/sampling_planner/{ego}/status", 10)
         self.path_pub = self.create_publisher(Path, f"/sampling_planner/{ego}/path", 1)
-        self.create_timer(1.0 / decision_hz, self._decide)
+        self.create_timer(1.0 / decision_hz, self._timed(self._decide))
         self.create_timer(1.0, self._log)
 
     # --- inputs
@@ -119,6 +121,21 @@ class SamplingPlannerNode(Node):
         return s_g
 
     # --- 5 Hz decision
+    def _timed(self, fn):
+        """fn itself, or with SNU_TAXI_TIMING_DIR set: fn that appends its wall time [ms] per call to
+        <dir>/<node>_<pid>.csv (decision-cycle compute time; off by default)."""
+        out = os.environ.get("SNU_TAXI_TIMING_DIR")
+        if not out:
+            return fn
+        os.makedirs(out, exist_ok=True)
+        log = open(os.path.join(out, f"{self.get_name()}_{os.getpid()}.csv"), "a", buffering=1)
+
+        def timed():
+            t = time.perf_counter()
+            fn()
+            log.write(f"{(time.perf_counter() - t) * 1e3:.3f}\n")
+        return timed
+
     def _decide(self):
         if self.odom is None or self.planner.ref is None or self.reached:
             self._publish(stop=True)
